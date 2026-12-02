@@ -513,6 +513,28 @@ export function SubmitFlow({
     return (
       <div className="animate-rise">
         {header}
+        {items
+          .filter((it) => canAddFiles(it, now))
+          .map((it) => (
+            <Notice
+              key={it.id}
+              className="mt-6 text-base"
+              action={
+                <Button size="sm" arrow onClick={() => open(it)}>
+                  Add files
+                </Button>
+              }
+            >
+              <span className="font-semibold">
+                Add the files missing from {it.title}
+              </span>{" "}
+              by{" "}
+              <span className="font-semibold tabular-nums">
+                {formatDeadline(it.submission!.addFilesUntil!, timeZone)}
+              </span>
+              . Your lecturer is waiting for them.
+            </Notice>
+          ))}
         <h2
           ref={stepHeading}
           tabIndex={-1}
@@ -529,6 +551,7 @@ export function SubmitFlow({
               const overdue = now > it.dueAt;
               const itOpen = isOpen(it, now);
               const available = !sub && itOpen;
+              const adding = canAddFiles(it, now);
               const preview = it.instructions
                 ? richTextPreview(it.instructions)
                 : "";
@@ -551,7 +574,7 @@ export function SubmitFlow({
                     onClick={() => open(it)}
                     aria-labelledby={`${ids}-title`}
                     aria-describedby={`${ids}-meta${preview ? ` ${ids}-brief` : ""}`}
-                    className={`group w-full rounded-2xl px-4 py-3.5 text-left ring-1 ring-line transition-[transform,box-shadow] duration-300 ease-spring hover:ring-line-strong active:scale-[0.99] ${available ? "bg-surface shadow-soft" : "bg-sunken"}`}
+                    className={`group w-full rounded-2xl px-4 py-3.5 text-left ring-1 ring-line transition-[transform,box-shadow] duration-300 ease-spring hover:ring-line-strong active:scale-[0.99] ${adding ? "bg-warn-soft ring-2 ring-warn/40 shadow-soft" : available ? "bg-surface shadow-soft" : "bg-sunken"}`}
                   >
                     <span className="flex items-baseline justify-between gap-3">
                       <span id={`${ids}-title`} className="font-medium">
@@ -610,7 +633,7 @@ export function SubmitFlow({
                     {cue && (
                       <span
                         aria-hidden
-                        className={`mt-2.5 flex items-center gap-1.5 text-sm font-medium ${available ? "text-ink" : "text-muted"}`}
+                        className={`mt-2.5 flex items-center gap-1.5 text-sm font-medium ${adding ? "font-semibold text-warn" : available ? "text-ink" : "text-muted"}`}
                       >
                         {cue}
                         <ArrowRight className="size-3.5 transition-transform duration-300 ease-out-expo group-hover:translate-x-0.5" />
@@ -758,9 +781,9 @@ export function SubmitFlow({
         {addUntil !== null && canAddFiles(item, now) && (
           <section
             aria-labelledby="add-heading"
-            className="mt-5 rounded-2xl bg-surface p-4 shadow-soft ring-1 ring-line sm:p-5"
+            className="mt-5 rounded-2xl bg-surface p-4 shadow-soft ring-2 ring-warn/50 sm:p-5"
           >
-            <h3 id="add-heading" className="text-lg font-semibold tracking-tight">
+            <h3 id="add-heading" className="text-lg font-semibold tracking-tight text-warn">
               Add missing files
             </h3>
             <p className="mt-1 text-sm">
