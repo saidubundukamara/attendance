@@ -445,6 +445,8 @@ describe("group work", () => {
       ["905004444", "Bob Kamara"],
       ["905005555", "Cara Sesay"],
       ["905006666", "Dan Koroma"],
+      ["905007777", "Eve Conteh"],
+      ["905008888", "Fay Bangura"],
     ]) {
       const id = (
         await db.insert(students).values({ studentId, name }).returning().get()
@@ -515,31 +517,34 @@ describe("group work", () => {
     const { getAssignmentDetail, getClassAssignments, getClassSubmissionMatrix } =
       await import("@/lib/data/assignments");
     const { loadSubmissionsGrid } = await import("@/lib/sheets/submissions");
-    await groupSubmit("1111", ["4444"]);
+    await groupSubmit("1111", ["4444", "5555"]);
 
     const item = (await getClassAssignments(db, classId)).find((i) => i.id === projectId);
-    expect(item?.submitted).toBe(2);
+    expect(item?.submitted).toBe(3);
 
     const detail = await getAssignmentDetail(db, projectId);
     const byName = Object.fromEntries(
       detail!.roster.map((e) => [e.name, e.submission]),
     );
-    expect(byName["Ada Lovelace"]).toMatchObject({ submittedBy: null, groupmates: ["Bob Kamara"] });
+    expect(byName["Ada Lovelace"]).toMatchObject({
+      submittedBy: null,
+      groupmates: ["Bob Kamara", "Cara Sesay"],
+    });
     expect(byName["Bob Kamara"]).toMatchObject({
       submittedBy: "Ada Lovelace",
-      groupmates: ["Ada Lovelace"],
+      groupmates: ["Ada Lovelace", "Cara Sesay"],
       files: [{ name: "essay.pdf" }],
     });
-    expect(byName["Cara Sesay"]).toBeNull();
+    expect(byName["Dan Koroma"]).toBeNull();
 
     const matrix = await getClassSubmissionMatrix(db, classId);
     expect(
       matrix.items.find((i) => i.id === projectId)?.missing.map((s) => s.name),
-    ).toEqual(["Cara Sesay", "Dan Koroma"]);
+    ).toEqual(["Dan Koroma", "Eve Conteh", "Fay Bangura"]);
 
     const grid = await loadSubmissionsGrid(db, classId);
     expect(grid.cells.get(`${ids["Bob Kamara"]}:${projectId}`)).toMatchObject({ late: false });
-    expect(grid.cells.get(`${ids["Cara Sesay"]}:${projectId}`)).toBeUndefined();
+    expect(grid.cells.get(`${ids["Dan Koroma"]}:${projectId}`)).toBeUndefined();
   });
 
   it("refuses groups that break the rules", async () => {
@@ -548,9 +553,11 @@ describe("group work", () => {
       return r.code === "OK" ? "OK" : `${r.code}: ${r.message ?? ""}`;
     };
     expect(await code("1111", ["4444", "5555", "6666"])).toMatch(/^BAD_GROUP: .*at most 3/);
-    expect(await code("1111", ["3333"])).toMatch(/^BAD_GROUP: .*ending 3333/);
-    expect(await code("1111", ["2222"])).toMatch(/^BAD_GROUP/); // left the class
-    expect(await code("1111", ["1111"])).toMatch(/^BAD_GROUP: You're already/);
+    expect(await code("1111", [])).toMatch(/^BAD_GROUP: Add at least 2 group members/);
+    expect(await code("1111", ["4444"])).toMatch(/^BAD_GROUP: Add at least 2 group members/);
+    expect(await code("1111", ["3333", "4444"])).toMatch(/^BAD_GROUP: .*ending 3333/);
+    expect(await code("1111", ["2222", "4444"])).toMatch(/^BAD_GROUP/); // left the class
+    expect(await code("1111", ["1111", "4444"])).toMatch(/^BAD_GROUP: You're already/);
     expect(await code("1111", ["4444", "4444"])).toMatch(/^BAD_GROUP: Bob Kamara is listed twice/);
     // Members on individual work.
     const r = await start({ memberIdsRaw: ["4444"] });
@@ -558,8 +565,8 @@ describe("group work", () => {
   });
 
   it("won't put someone in two groups", async () => {
-    await groupSubmit("1111", ["4444"]);
-    const again = await groupSubmit("5555", ["4444"]);
+    await groupSubmit("1111", ["4444", "5555"]);
+    const again = await groupSubmit("6666", ["4444", "7777"]);
     expect(again).toMatchObject({
       code: "MEMBER_TAKEN",
       message: "Bob Kamara has already been submitted for by Ada Lovelace.",
@@ -567,8 +574,8 @@ describe("group work", () => {
   });
 
   it("stops the second of two overlapping groups at confirmation", async () => {
-    const first = await start({ studentIdRaw: "1111", assignmentId: projectId, memberIdsRaw: ["4444"] });
-    const second = await start({ studentIdRaw: "5555", assignmentId: projectId, memberIdsRaw: ["4444"] });
+    const first = await start({ studentIdRaw: "1111", assignmentId: projectId, memberIdsRaw: ["4444", "7777"] });
+    const second = await start({ studentIdRaw: "5555", assignmentId: projectId, memberIdsRaw: ["4444", "8888"] });
     if (first.code !== "OK" || second.code !== "OK") throw new Error("start failed");
     const finish = (s: typeof first) =>
       completeSubmission(
@@ -585,7 +592,7 @@ describe("group work", () => {
     expect((await finish(first)).code).toBe("OK");
     expect((await finish(second)).code).toBe("MEMBER_TAKEN");
     // Cara is still free to hand in with someone else.
-    expect((await groupSubmit("5555", ["6666"])).code).toBe("OK");
+    expect((await groupSubmit("5555", ["6666", "8888"])).code).toBe("OK");
   });
 
   it("re-checks the group size if it shrinks while Drive is set up", async () => {
@@ -607,8 +614,8 @@ describe("group work", () => {
     await groupSubmit("1111", ["4444", "5555"]);
     const sub = (await db.select().from(submissions).get())!;
     await removeSubmission(db, sub.id);
-    expect((await groupSubmit("4444", ["1111"])).code).toBe("OK");
-    expect((await groupSubmit("5555", [])).code).toBe("OK");
+    expect((await groupSubmit("4444", ["1111", "6666"])).code).toBe("OK");
+    expect((await groupSubmit("5555", ["7777", "8888"])).code).toBe("OK");
   });
 
   it("looks up a group mate's name as they're added", async () => {
@@ -622,8 +629,15 @@ describe("group work", () => {
     expect((await look("1111")).code).toBe("BAD_GROUP");
     expect((await look("3333")).code).toBe("NOT_FOUND");
     expect((await look("4444", assignmentId)).code).toBe("BAD_GROUP");
-    await groupSubmit("5555", ["4444"]);
+    await groupSubmit("5555", ["4444", "6666"]);
     expect(await look("4444")).toMatchObject({ code: "MEMBER_TAKEN" });
+  });
+
+  it("asks for at least 3 group mates, or as many as the group size leaves room for", async () => {
+    const { groupMatesNeeded } = await import("@/lib/submission-files");
+    expect([null, 6, 4, 3, 2, 1].map(groupMatesNeeded)).toEqual([3, 3, 3, 2, 1, 0]);
+    // Individual work needs no one.
+    expect((await start({})).code).toBe("OK");
   });
 });
 

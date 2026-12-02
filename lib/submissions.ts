@@ -25,6 +25,7 @@ import {
   cleanFileName,
   fileExtension,
   type FileMeta,
+  groupMatesNeeded,
 } from "@/lib/submission-files";
 
 export type SubmitCode =
@@ -461,9 +462,17 @@ async function resolveGroup(
   input: StartInput,
 ): Promise<EnrolledStudent[] | { code: "BAD_GROUP" | "MEMBER_TAKEN"; message: string }> {
   const raws = (input.memberIdsRaw ?? []).slice(0, 50);
-  if (raws.length === 0) return [];
   if (!assignment.groupWork) {
-    return { code: "BAD_GROUP", message: "This item is not group work." };
+    return raws.length === 0
+      ? []
+      : { code: "BAD_GROUP", message: "This item is not group work." };
+  }
+  const needed = groupMatesNeeded(assignment.maxGroupSize);
+  if (raws.length < needed) {
+    return {
+      code: "BAD_GROUP",
+      message: `Add at least ${needed} group members before you submit.`,
+    };
   }
   const max = assignment.maxGroupSize ?? Infinity;
   if (raws.length + 1 > max) {

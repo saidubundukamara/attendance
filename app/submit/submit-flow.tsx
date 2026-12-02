@@ -19,6 +19,7 @@ import { STUDENT_ID_PREFIX } from "@/lib/student-id";
 import {
   ACCEPT_ATTRIBUTE,
   checkFiles,
+  groupMatesNeeded,
   MAX_FILE_BYTES,
   MAX_FILES,
 } from "@/lib/submission-files";
@@ -670,6 +671,8 @@ export function SubmitFlow({
   const overdue = now > item.dueAt;
   const total = files.reduce((sum, f) => sum + f.size, 0);
   const sent = progress?.reduce((sum, n) => sum + n, 0) ?? 0;
+  const matesNeeded = item.groupWork ? groupMatesNeeded(item.maxGroupSize) : 0;
+  const matesShort = members.length < matesNeeded;
   const label =
     files.length === 0
       ? "Submit"
@@ -798,6 +801,11 @@ export function SubmitFlow({
       )}
 
       <div className="mt-6">
+        {!busy && matesShort && (
+          <p className="mb-3 text-sm text-warn">
+            Add at least {matesNeeded} group members before you submit.
+          </p>
+        )}
         {!busy && (
           <p className="mb-3 text-sm">
             You can only submit once, so add every file before you press
@@ -810,7 +818,7 @@ export function SubmitFlow({
               ? `Uploading… ${formatSize(sent)} of ${formatSize(total)}`
               : "Preparing upload…"}
           </p>
-        ) : overdue && files.length > 0 && !checkFiles(files) ? (
+        ) : overdue && files.length > 0 && !checkFiles(files) && !matesShort ? (
           <ConfirmButton
             label={`${label} late`}
             question="It will be marked LATE. Submit anyway?"
@@ -823,7 +831,7 @@ export function SubmitFlow({
             size="lg"
             arrow
             block
-            disabled={files.length === 0 || Boolean(checkFiles(files))}
+            disabled={files.length === 0 || Boolean(checkFiles(files)) || matesShort}
             onClick={() => void submit()}
           >
             {overdue ? `${label} late` : label}

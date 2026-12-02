@@ -10,6 +10,14 @@ export type AllowedExtension = keyof typeof ALLOWED_TYPES;
 export const ACCEPT_ATTRIBUTE = ".pdf,.docx,.zip";
 export const MAX_FILES = 5;
 export const MAX_FILE_BYTES = 200 * 1024 * 1024;
+
+// Group work is handed in with at least this many group mates added, so the
+// rest of the group isn't left without a submission. Never more than the
+// item's largest group leaves room for.
+export const MIN_GROUP_MATES = 3;
+export function groupMatesNeeded(maxGroupSize: number | null): number {
+  return Math.max(0, Math.min(MIN_GROUP_MATES, (maxGroupSize ?? Infinity) - 1));
+}
 // Browsers report these types for the same files, depending on the OS.
 const ACCEPTED_MIMES: Record<AllowedExtension, string[]> = {
   pdf: ["application/pdf", "application/x-pdf"],
