@@ -12,10 +12,13 @@ import type { DriveFile, DriveIo } from "@/lib/google/drive";
 import { clearHits } from "@/lib/ratelimit";
 import { checkFiles, cleanFileName } from "@/lib/submission-files";
 import {
+  completeAddition,
   completeSubmission,
   lookupStudent,
   rejudgeLateness,
   removeSubmission,
+  setAddFilesUntil,
+  startAddition,
   startSubmission,
   UPLOAD_WINDOW_MS,
 } from "@/lib/submissions";
@@ -140,6 +143,47 @@ async function submitOk(now = NOW) {
   );
 }
 
+const REPORT = { name: "report.docx", size: 2000, type: "" };
+
+function startAdd(studentIdRaw = "1111", now = NOW, target = assignmentId) {
+  return startAddition(
+    db,
+    drive.io,
+    {
+      classId,
+      studentIdRaw,
+      assignmentId: target,
+      files: [REPORT],
+      origin: "https://app.test",
+      ip,
+      userAgent: "test",
+    },
+    now,
+  );
+}
+
+// Starts an addition, "uploads" its files and confirms it.
+async function addOk(studentIdRaw = "1111", now = NOW, target = assignmentId) {
+  const started = await startAdd(studentIdRaw, now, target);
+  if (started.code !== "OK") return started;
+  const uploads = started.uploads.map((u) => ({
+    fileId: u.fileId,
+    driveFileId: drive.upload(u.uploadUrl),
+  }));
+  return completeAddition(
+    db,
+    drive.io,
+    { submissionId: started.submissionId, token: started.token, uploads, ip },
+    now + 1000,
+  );
+}
+
+async function allowAdding(until: number | null) {
+  const sub = (await db.select().from(submissions).get())!;
+  await setAddFilesUntil(db, sub.id, until);
+  return sub;
+}
+
 describe("file rules", () => {
   it("accepts pdf, docx and zip, including types browsers leave blank", () => {
     expect(
@@ -190,7 +234,7 @@ describe("lookupStudent", () => {
     await submitOk();
     const result = await lookupStudent(db, { classId, studentIdRaw: "1111", ip }, NOW);
     expect(result).toMatchObject({
-      items: [{ submission: { late: false, files: ["essay.pdf"] } }],
+      items: [{ submission: { late: false, files: [{ name: "essay.pdf", addedAt: null }] } }],
     });
   });
 });
@@ -198,7 +242,7 @@ describe("lookupStudent", () => {
 describe("startSubmission and completeSubmission", () => {
   it("records an on-time submission and names the file after the student", async () => {
     const result = await submitOk();
-    expect(result).toMatchObject({ code: "OK", late: false, files: ["essay.pdf"] });
+    expect(result).toMatchObject({ code: "OK", late: false, files: [{ name: "essay.pdf", addedAt: null }] });
     const [file] = [...drive.files.values()];
     expect(file.name).toBe("905001111 - Ada Lovelace - essay.pdf");
     expect(file.parents[0]).toMatch(/Assignment 1$/);
@@ -501,7 +545,7 @@ describe("group work", () => {
     expect(bob.items.find((i) => i.id === projectId)?.submission).toMatchObject({
       submittedBy: "Ada Lovelace",
       members: ["Ada Lovelace", "Bob Kamara", "Cara Sesay"],
-      files: ["essay.pdf"],
+      files: [{ name: "essay.pdf", addedAt: null }],
     });
     const ada = await lookupStudent(db, { classId, studentIdRaw: "1111", ip });
     if (ada.code !== "OK") throw new Error(ada.code);
@@ -618,6 +662,23 @@ describe("group work", () => {
     expect((await groupSubmit("5555", ["7777", "8888"])).code).toBe("OK");
   });
 
+  it("lets a group mate add files, but not someone outside the group", async () => {
+    await groupSubmit("1111", ["4444", "5555"]);
+    await allowAdding(NOW + DAY);
+    expect(await addOk("4444", NOW, projectId)).toMatchObject({
+      code: "OK",
+      files: [
+        { name: "essay.pdf", addedAt: null },
+        { name: "report.docx", addedAt: NOW + 1000 },
+      ],
+    });
+    // Named after whoever added it.
+    expect([...drive.files.values()].at(-1)?.name).toBe(
+      "905004444 - Bob Kamara - report.docx",
+    );
+    expect((await startAdd("6666", NOW, projectId)).code).toBe("NOT_ALLOWED");
+  });
+
   it("looks up a group mate's name as they're added", async () => {
     const { lookupMember } = await import("@/lib/submissions");
     const look = (memberRaw: string, target = projectId) =>
@@ -638,6 +699,127 @@ describe("group work", () => {
     expect([null, 6, 4, 3, 2, 1].map(groupMatesNeeded)).toEqual([3, 3, 3, 2, 1, 0]);
     // Individual work needs no one.
     expect((await start({})).code).toBe("OK");
+  });
+});
+
+describe("adding missing files", () => {
+  it("adds files to a granted submission and keeps its time and late mark", async () => {
+    await submitOk(NOW + 2 * DAY);
+    const before = await allowAdding(NOW + 4 * DAY);
+    // Closed by the lecturer: what was granted still stands.
+    await db.update(assignments).set({ open: false }).run();
+    const added = await addOk("1111", NOW + 3 * DAY);
+    expect(added).toMatchObject({
+      code: "OK",
+      late: true,
+      files: [
+        { name: "essay.pdf", addedAt: null },
+        { name: "report.docx", addedAt: NOW + 3 * DAY + 1000 },
+      ],
+    });
+    const after = (await db.select().from(submissions).get())!;
+    expect(after).toMatchObject({
+      status: before.status,
+      late: before.late,
+      submittedAt: before.submittedAt,
+      startedAt: before.startedAt,
+      addToken: null,
+    });
+
+    const look = await lookupStudent(db, { classId, studentIdRaw: "1111", ip }, NOW);
+    expect(look).toMatchObject({
+      items: [
+        {
+          submission: {
+            addFilesUntil: NOW + 4 * DAY,
+            files: [{ name: "essay.pdf" }, { name: "report.docx" }],
+          },
+        },
+      ],
+    });
+
+    const { getAssignmentDetail } = await import("@/lib/data/assignments");
+    const detail = await getAssignmentDetail(db, assignmentId);
+    expect(detail!.roster[0].submission?.files).toMatchObject([
+      { name: "essay.pdf", addedAt: null },
+      { name: "report.docx", addedAt: NOW + 3 * DAY + 1000 },
+    ]);
+    const { buildSubmissionsGrid, loadSubmissionsGrid } = await import(
+      "@/lib/sheets/submissions"
+    );
+    const grid = buildSubmissionsGrid(await loadSubmissionsGrid(db, classId), "UTC");
+    expect(grid[1][2]).toMatch(/^LATE .* \+ files added /);
+  });
+
+  it("refuses students who were not granted it, or whose time has run out", async () => {
+    expect((await startAdd()).code).toBe("NOT_ALLOWED"); // nothing handed in
+    await submitOk();
+    expect((await startAdd()).code).toBe("NOT_ALLOWED"); // not granted
+    await allowAdding(NOW + DAY);
+    expect((await startAdd("1111", NOW + DAY)).code).toBe("NOT_ALLOWED"); // expired
+    await allowAdding(null);
+    expect((await startAdd()).code).toBe("NOT_ALLOWED"); // stopped
+  });
+
+  it("still applies the file rules", async () => {
+    await submitOk();
+    await allowAdding(NOW + DAY);
+    const r = await startAddition(db, drive.io, {
+      classId,
+      studentIdRaw: "1111",
+      assignmentId,
+      files: [{ name: "virus.exe", size: 5, type: "" }],
+      origin: "https://app.test",
+      ip,
+      userAgent: "test",
+    }, NOW);
+    expect(r.code).toBe("BAD_FILE");
+  });
+
+  it("hides an unfinished addition and drops it when another starts", async () => {
+    await submitOk();
+    await allowAdding(NOW + DAY);
+    const first = await startAdd();
+    if (first.code !== "OK") throw new Error(first.code);
+    const look = await lookupStudent(db, { classId, studentIdRaw: "1111", ip }, NOW);
+    expect(look).toMatchObject({
+      items: [{ submission: { files: [{ name: "essay.pdf" }] } }],
+    });
+    const { getAssignmentDetail } = await import("@/lib/data/assignments");
+    expect((await getAssignmentDetail(db, assignmentId))!.roster[0].submission?.files).toHaveLength(1);
+
+    // A second try takes over; the first one's confirmation then expires.
+    const second = await addOk();
+    expect(second).toMatchObject({ code: "OK" });
+    const stale = await completeAddition(db, drive.io, {
+      submissionId: first.submissionId,
+      token: first.token,
+      uploads: [{ fileId: first.uploads[0].fileId, driveFileId: drive.upload(first.uploads[0].uploadUrl) }],
+      ip,
+    }, NOW + 1000);
+    expect(stale.code).toBe("EXPIRED");
+    const { submissionFiles } = await import("@/lib/db/schema");
+    expect(await db.select().from(submissionFiles).all()).toHaveLength(2);
+  });
+
+  it("treats a repeated confirmation as success and refuses files not in Drive", async () => {
+    await submitOk();
+    await allowAdding(NOW + DAY);
+    const started = await startAdd();
+    if (started.code !== "OK") throw new Error(started.code);
+    const fileId = started.uploads[0].fileId;
+    const complete = (driveFileId: string, token = started.token) =>
+      completeAddition(db, drive.io, {
+        submissionId: started.submissionId,
+        token,
+        uploads: [{ fileId, driveFileId }],
+        ip,
+      }, NOW);
+    expect((await complete("missing")).code).toBe("UPLOAD_FAILED");
+    const driveFileId = drive.upload(started.uploads[0].uploadUrl);
+    expect((await complete(driveFileId)).code).toBe("OK");
+    expect((await complete(driveFileId)).code).toBe("OK");
+    expect((await complete("other")).code).toBe("EXPIRED");
   });
 });
 

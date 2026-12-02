@@ -224,6 +224,12 @@ export const submissions = sqliteTable(
     submittedAt: integer("submitted_at"),
     ip: text("ip"),
     userAgent: text("user_agent"),
+    // Set by the lecturer when files were left out: until then (Unix ms),
+    // anyone the submission covers may add files to it.
+    addFilesUntil: integer("add_files_until"),
+    // The upload adding files, like uploadToken/startedAt for the first one.
+    addToken: text("add_token"),
+    addStartedAt: integer("add_started_at"),
   },
   (t) => [
     uniqueIndex("submissions_assignment_student_uq").on(
@@ -245,8 +251,11 @@ export const submissionFiles = sqliteTable(
     driveName: text("drive_name").notNull(),
     mime: text("mime").notNull(),
     size: integer("size").notNull(),
-    // Null until the upload is confirmed.
+    // Null until the upload is confirmed. Lists of files skip null rows,
+    // so files still being added never show.
     driveFileId: text("drive_file_id"),
+    // When the file was added after the hand-in; null for the original files.
+    addedAt: integer("added_at"),
   },
   (t) => [index("submission_files_submission_idx").on(t.submissionId)],
 );

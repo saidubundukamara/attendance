@@ -21,6 +21,7 @@ function covered(db: Db) {
       submittedBy: submissions.studentId,
       late: submissions.late,
       submittedAt: submissions.submittedAt,
+      addFilesUntil: submissions.addFilesUntil,
     })
     .from(submissionMembers)
     .innerJoin(submissions, eq(submissions.id, submissionMembers.submissionId));
@@ -74,7 +75,15 @@ export type RosterEntry = {
     id: number;
     late: boolean;
     submittedAt: number;
-    files: { name: string; driveFileId: string; size: number }[];
+    // `addedAt` is set on files added after the hand-in.
+    files: {
+      name: string;
+      driveFileId: string;
+      size: number;
+      addedAt: number | null;
+    }[];
+    // Until when the lecturer lets them add files they left out, or null.
+    addFilesUntil: number | null;
     // Group work: who submitted, when it wasn't this student, and the
     // others the same submission covers.
     submittedBy: string | null;
@@ -113,6 +122,7 @@ export async function getAssignmentDetail(db: Db, assignmentId: number) {
           name: submissionFiles.originalName,
           driveFileId: submissionFiles.driveFileId,
           size: submissionFiles.size,
+          addedAt: submissionFiles.addedAt,
         })
         .from(submissionFiles)
         .where(
@@ -158,6 +168,7 @@ export async function getAssignmentDetail(db: Db, assignmentId: number) {
             id: sub.submissionId,
             late: sub.late,
             submittedAt: sub.submittedAt ?? 0,
+            addFilesUntil: sub.addFilesUntil,
             submittedBy:
               sub.submittedBy === s.id
                 ? null
@@ -174,6 +185,7 @@ export async function getAssignmentDetail(db: Db, assignmentId: number) {
                 name: f.name,
                 driveFileId: f.driveFileId as string,
                 size: f.size,
+                addedAt: f.addedAt,
               })),
           }
         : null,

@@ -9,6 +9,7 @@ import {
   classes,
   enrollments,
   students,
+  submissionFiles,
   submissionMembers,
   submissions,
 } from "@/lib/db/schema";
@@ -21,12 +22,16 @@ export function submissionsTabTitle(classCode: string): string {
   return `${SUBMISSIONS_TAB_PREFIX}${classCode}`;
 }
 
+// When files were last added to a submission after it was handed in, or
+// null when nothing has been added.
+type Cell = { late: boolean; submittedAt: number; addedAt?: number | null };
+
 export type GridInput = {
   columns: { id: number; title: string }[];
   // Active roster, plus anyone who has since left but did submit something.
   rows: { id: number; studentId: string; name: string }[];
   // Keyed `${studentRowId}:${assignmentId}`.
-  cells: Map<string, { late: boolean; submittedAt: number }>;
+  cells: Map<string, Cell>;
 };
 
 export function buildSubmissionsGrid(
@@ -41,7 +46,10 @@ export function buildSubmissionsGrid(
       const cell = input.cells.get(`${row.id}:${col.id}`);
       if (!cell) return "";
       const stamp = formatStamp(cell.submittedAt, timeZone);
-      return cell.late ? `LATE ${stamp}` : stamp;
+      const added = cell.addedAt
+        ? ` + files added ${formatStamp(cell.addedAt, timeZone)}`
+        : "";
+      return `${cell.late ? `LATE ${stamp}` : stamp}${added}`;
     }),
   ]);
   return [header, ...body];
@@ -66,6 +74,7 @@ export async function loadSubmissionsGrid(
           assignmentId: submissionMembers.assignmentId,
           late: submissions.late,
           submittedAt: submissions.submittedAt,
+          addedAt: sql<number | null>`(SELECT max(${submissionFiles.addedAt}) FROM ${submissionFiles} WHERE ${submissionFiles.submissionId} = ${submissions.id} AND ${submissionFiles.driveFileId} IS NOT NULL)`,
         })
         .from(submissionMembers)
         .innerJoin(
@@ -101,11 +110,12 @@ export async function loadSubmissionsGrid(
     .filter((s) => s.active || submitted.has(s.id))
     .map(({ id, studentId, name }) => ({ id, studentId, name }));
 
-  const cells = new Map<string, { late: boolean; submittedAt: number }>();
+  const cells = new Map<string, Cell>();
   for (const d of done) {
     cells.set(`${d.studentId}:${d.assignmentId}`, {
       late: d.late,
       submittedAt: d.submittedAt ?? 0,
+      addedAt: d.addedAt,
     });
   }
   return { columns, rows, cells };

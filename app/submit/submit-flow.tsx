@@ -24,7 +24,11 @@ import {
   MAX_FILES,
 } from "@/lib/submission-files";
 import { acceptsSubmissions, closedByCutoff } from "@/lib/late-window";
-import type { LookupResult, StudentItem } from "@/lib/submissions";
+import type {
+  LookupResult,
+  StudentItem,
+  SubmittedFile,
+} from "@/lib/submissions";
 import {
   formatDeadline,
   formatStamp,
@@ -45,13 +49,21 @@ function lateNote(item: StudentItem, timeZone: string) {
     : `You can still submit until ${formatDeadline(item.closesAt, timeZone)}, but it will be marked LATE.`;
 }
 
+// The lecturer has let the student add files they left out, until a time
+// that has not passed yet.
+function canAddFiles(item: StudentItem, now: number) {
+  return now < (item.submission?.addFilesUntil ?? 0);
+}
+
 type ClassOption = { id: number; code: string; moduleName: string | null };
 type Student = Extract<LookupResult, { code: "OK" }>["student"];
 type Done = {
   late: boolean;
   submittedAt: number;
-  files: string[];
+  files: SubmittedFile[];
   members: string[];
+  // True when files were added to an earlier hand-in.
+  added?: boolean;
 };
 // A group mate added on the upload step, as the server confirmed them.
 type Member = { digits: string; studentId: string; name: string };
@@ -61,6 +73,7 @@ const MESSAGES: Record<string, string> = {
   INVALID_ID: "Enter the last 4 digits of your student ID.",
   NO_ASSIGNMENT: "That item no longer exists. Go back and pick again.",
   CLOSED: "This item has closed. It no longer accepts submissions.",
+  NOT_ALLOWED: "Adding files to this item is not open to you. Ask your lecturer.",
   ALREADY_SUBMITTED: "You have already submitted this item. Each item takes one submission.",
   EXPIRED: "The upload took too long and has expired. Please try again.",
   UPLOAD_FAILED: "The upload did not go through. Check your connection and try again.",
@@ -292,7 +305,9 @@ export function SubmitFlow({
     setError(next.length ? checkFiles(next) : null);
   }
 
-  async function submit() {
+  // Hands in the chosen files, or adds them to the student's earlier
+  // submission when `adding`. Same upload either way.
+  async function send(adding = false) {
     if (!item || classId === "") return;
     const problem = checkFiles(files);
     if (problem) {
@@ -311,13 +326,23 @@ export function SubmitFlow({
             uploads: { fileId: number; uploadUrl: string }[];
           }
         | { code: string; message?: string };
-      const start = await post<Start>("/api/submit/start", {
-        classId,
-        studentId: digits,
-        assignmentId: item.id,
-        members: item.groupWork ? members.map((m) => m.digits) : [],
-        files: files.map((f) => ({ name: f.name, size: f.size, type: f.type })),
-      });
+      const fileMeta = files.map((f) => ({
+        name: f.name,
+        size: f.size,
+        type: f.type,
+      }));
+      const start = await post<Start>(
+        adding ? "/api/submit/add/start" : "/api/submit/start",
+        adding
+          ? { classId, studentId: digits, assignmentId: item.id, files: fileMeta }
+          : {
+              classId,
+              studentId: digits,
+              assignmentId: item.id,
+              members: item.groupWork ? members.map((m) => m.digits) : [],
+              files: fileMeta,
+            },
+      );
       if (start.code !== "OK" || !("uploads" in start)) {
         setError(message(start));
         return;
@@ -343,7 +368,7 @@ export function SubmitFlow({
 
       const complete = await post<
         (Done & { code: "OK" }) | { code: string; message?: string }
-      >("/api/submit/complete", {
+      >(adding ? "/api/submit/add/complete" : "/api/submit/complete", {
         submissionId: start.submissionId,
         token: start.token,
         uploads,
@@ -358,12 +383,17 @@ export function SubmitFlow({
         files: complete.files,
         members: complete.members,
       };
-      setDone(result);
+      setDone({ ...result, added: adding });
       setItems((all) =>
         all.map((it) =>
-          it.id === item.id
-            ? { ...it, submission: { ...result, submittedBy: null } }
-            : it,
+          it.id !== item.id
+            ? it
+            : adding && it.submission
+              ? { ...it, submission: { ...it.submission, files: result.files } }
+              : {
+                  ...it,
+                  submission: { ...result, submittedBy: null, addFilesUntil: null },
+                },
         ),
       );
     } catch {
@@ -503,7 +533,9 @@ export function SubmitFlow({
                 ? richTextPreview(it.instructions)
                 : "";
               const cue = sub
-                ? "View your submission"
+                ? canAddFiles(it, now)
+                  ? "Add missing files"
+                  : "View your submission"
                 : !itOpen
                   ? preview
                     ? "Read the instructions"
@@ -594,117 +626,12 @@ export function SubmitFlow({
     );
   }
 
-  // The item, finished or closed: the brief and what was handed in, to read
-  // back. Nothing can be sent from here.
-  if (!done && (item.submission || !isOpen(item, now))) {
-    return (
-      <div className="animate-rise">
-        {header}
-        {backButton}
-        <h2
-          ref={stepHeading}
-          tabIndex={-1}
-          className="mt-3 text-2xl font-semibold tracking-tight outline-none"
-        >
-          {item.title}
-        </h2>
-        <ItemStatus item={item} now={now} timeZone={timeZone} />
-        {item.instructions && <Brief text={item.instructions} />}
-      </div>
-    );
-  }
-
-  // Step 4: confirmation.
-  if (done) {
-    return (
-      <div className="animate-rise">
-        {header}
-        <div
-          className={`mt-10 flex size-16 animate-pop items-center justify-center rounded-full ${done.late ? "bg-warn-soft text-warn" : "bg-accent-soft text-accent-strong"}`}
-        >
-          <Check className="size-7" />
-        </div>
-        <h2
-          ref={stepHeading}
-          tabIndex={-1}
-          className="mt-6 text-2xl font-semibold tracking-tight outline-none"
-        >
-          {item.title} submitted
-        </h2>
-        <p className="mt-1 text-muted">
-          Received {formatDeadline(done.submittedAt, timeZone)}
-        </p>
-        {done.late && (
-          <Notice tone="warn" className="mt-5">
-            This was submitted after the deadline (
-            {formatDeadline(item.dueAt, timeZone)}) and is marked{" "}
-            <strong>LATE</strong>.
-          </Notice>
-        )}
-        {done.members.length > 1 && (
-          <p className="mt-5 text-sm">
-            Handed in for{" "}
-            <span className="font-medium">{done.members.join(", ")}</span>.
-            They don&rsquo;t need to submit it again.
-          </p>
-        )}
-        <ul className="mt-6 space-y-1 text-sm">
-          {done.files.map((name) => (
-            <li key={name} className="truncate">
-              {name}
-            </li>
-          ))}
-        </ul>
-        <Button
-          variant="secondary"
-          size="lg"
-          className="mt-8"
-          onClick={close}
-        >
-          Back to the list
-        </Button>
-      </div>
-    );
-  }
-
-  // Step 3: upload.
-  const overdue = now > item.dueAt;
+  // The file chooser, list and upload progress, shared by a first hand-in
+  // and by adding missing files.
   const total = files.reduce((sum, f) => sum + f.size, 0);
   const sent = progress?.reduce((sum, n) => sum + n, 0) ?? 0;
-  const matesNeeded = item.groupWork ? groupMatesNeeded(item.maxGroupSize) : 0;
-  const matesShort = members.length < matesNeeded;
-  const label =
-    files.length === 0
-      ? "Submit"
-      : files.length === 1
-        ? "Submit 1 file"
-        : `Submit ${files.length} files`;
-
-  return (
-    <div className="animate-rise">
-      {header}
-      {backButton}
-      <h2
-        ref={stepHeading}
-        tabIndex={-1}
-        className="mt-3 text-2xl font-semibold tracking-tight outline-none"
-      >
-        {item.title}
-      </h2>
-      <DeadlinePanel item={item} now={now} timeZone={timeZone} />
-      {item.instructions && <Brief text={item.instructions} />}
-      {item.groupWork && classId !== "" && (
-        <GroupMembers
-          classId={classId}
-          assignmentId={item.id}
-          submitter={{ digits, name: displayName(student.name) }}
-          max={item.maxGroupSize ?? 1}
-          members={members}
-          onChange={setMembers}
-          disabled={busy}
-        />
-      )}
-
+  const filePicker = (
+    <>
       <div className="mt-6">
         <input
           ref={fileInput}
@@ -799,6 +726,154 @@ export function SubmitFlow({
           {error}
         </Notice>
       )}
+    </>
+  );
+  const uploading = (
+    <p role="status" className="text-sm text-muted tabular-nums">
+      {progress
+        ? `Uploading… ${formatSize(sent)} of ${formatSize(total)}`
+        : "Preparing upload…"}
+    </p>
+  );
+  const fileCount =
+    files.length === 1 ? "1 file" : `${files.length} files`;
+
+  // The item, finished or closed: the brief and what was handed in, to read
+  // back. Nothing can be sent from here, unless the lecturer has let the
+  // student add files they left out.
+  if (!done && (item.submission || !isOpen(item, now))) {
+    const addUntil = item.submission?.addFilesUntil ?? null;
+    return (
+      <div className="animate-rise">
+        {header}
+        {backButton}
+        <h2
+          ref={stepHeading}
+          tabIndex={-1}
+          className="mt-3 text-2xl font-semibold tracking-tight outline-none"
+        >
+          {item.title}
+        </h2>
+        <ItemStatus item={item} now={now} timeZone={timeZone} />
+        {addUntil !== null && canAddFiles(item, now) && (
+          <section
+            aria-labelledby="add-heading"
+            className="mt-5 rounded-2xl bg-surface p-4 shadow-soft ring-1 ring-line sm:p-5"
+          >
+            <h3 id="add-heading" className="text-lg font-semibold tracking-tight">
+              Add missing files
+            </h3>
+            <p className="mt-1 text-sm">
+              Your lecturer has let you add files you left out, until{" "}
+              <span className="font-medium tabular-nums">
+                {formatDeadline(addUntil, timeZone)}
+              </span>
+              . The files you already handed in stay as they are.
+            </p>
+            {filePicker}
+            <div className="mt-6">
+              {busy ? (
+                uploading
+              ) : (
+                <Button
+                  size="lg"
+                  arrow
+                  block
+                  disabled={files.length === 0 || Boolean(checkFiles(files))}
+                  onClick={() => void send(true)}
+                >
+                  {files.length === 0 ? "Add files" : `Add ${fileCount}`}
+                </Button>
+              )}
+            </div>
+          </section>
+        )}
+        {item.instructions && <Brief text={item.instructions} />}
+      </div>
+    );
+  }
+
+  // Step 4: confirmation.
+  if (done) {
+    return (
+      <div className="animate-rise">
+        {header}
+        <div
+          className={`mt-10 flex size-16 animate-pop items-center justify-center rounded-full ${done.late ? "bg-warn-soft text-warn" : "bg-accent-soft text-accent-strong"}`}
+        >
+          <Check className="size-7" />
+        </div>
+        <h2
+          ref={stepHeading}
+          tabIndex={-1}
+          className="mt-6 text-2xl font-semibold tracking-tight outline-none"
+        >
+          {done.added ? `Files added to ${item.title}` : `${item.title} submitted`}
+        </h2>
+        <p className="mt-1 text-muted">
+          {done.added
+            ? "Your submission now has these files:"
+            : `Received ${formatDeadline(done.submittedAt, timeZone)}`}
+        </p>
+        {done.late && !done.added && (
+          <Notice tone="warn" className="mt-5">
+            This was submitted after the deadline (
+            {formatDeadline(item.dueAt, timeZone)}) and is marked{" "}
+            <strong>LATE</strong>.
+          </Notice>
+        )}
+        {done.members.length > 1 && !done.added && (
+          <p className="mt-5 text-sm">
+            Handed in for{" "}
+            <span className="font-medium">{done.members.join(", ")}</span>.
+            They don&rsquo;t need to submit it again.
+          </p>
+        )}
+        <FileList files={done.files} timeZone={timeZone} className="mt-6" />
+        <Button
+          variant="secondary"
+          size="lg"
+          className="mt-8"
+          onClick={close}
+        >
+          Back to the list
+        </Button>
+      </div>
+    );
+  }
+
+  // Step 3: upload.
+  const overdue = now > item.dueAt;
+  const matesNeeded = item.groupWork ? groupMatesNeeded(item.maxGroupSize) : 0;
+  const matesShort = members.length < matesNeeded;
+  const label = files.length === 0 ? "Submit" : `Submit ${fileCount}`;
+
+  return (
+    <div className="animate-rise">
+      {header}
+      {backButton}
+      <h2
+        ref={stepHeading}
+        tabIndex={-1}
+        className="mt-3 text-2xl font-semibold tracking-tight outline-none"
+      >
+        {item.title}
+      </h2>
+      <DeadlinePanel item={item} now={now} timeZone={timeZone} />
+      {item.instructions && <Brief text={item.instructions} />}
+      {item.groupWork && classId !== "" && (
+        <GroupMembers
+          classId={classId}
+          assignmentId={item.id}
+          submitter={{ digits, name: displayName(student.name) }}
+          max={item.maxGroupSize ?? 1}
+          members={members}
+          onChange={setMembers}
+          disabled={busy}
+        />
+      )}
+
+      {filePicker}
 
       <div className="mt-6">
         {!busy && matesShort && (
@@ -813,18 +888,14 @@ export function SubmitFlow({
           </p>
         )}
         {busy ? (
-          <p role="status" className="text-sm text-muted tabular-nums">
-            {progress
-              ? `Uploading… ${formatSize(sent)} of ${formatSize(total)}`
-              : "Preparing upload…"}
-          </p>
+          uploading
         ) : overdue && files.length > 0 && !checkFiles(files) && !matesShort ? (
           <ConfirmButton
             label={`${label} late`}
             question="It will be marked LATE. Submit anyway?"
             confirmLabel="Submit late"
             variant="secondary"
-            onConfirm={() => void submit()}
+            onConfirm={() => void send()}
           />
         ) : (
           <Button
@@ -832,7 +903,7 @@ export function SubmitFlow({
             arrow
             block
             disabled={files.length === 0 || Boolean(checkFiles(files)) || matesShort}
-            onClick={() => void submit()}
+            onClick={() => void send()}
           >
             {overdue ? `${label} late` : label}
           </Button>
@@ -1012,15 +1083,39 @@ function ItemStatus({
         </p>
       )}
       {sub && sub.files.length > 0 && (
-        <ul className="mt-3 space-y-1 border-t border-ink/10 pt-3 text-sm">
-          {sub.files.map((name) => (
-            <li key={name} className="truncate">
-              {name}
-            </li>
-          ))}
-        </ul>
+        <FileList
+          files={sub.files}
+          timeZone={timeZone}
+          className="mt-3 border-t border-ink/10 pt-3"
+        />
       )}
     </div>
+  );
+}
+
+// What a submission holds, with files added after the hand-in marked.
+function FileList({
+  files,
+  timeZone,
+  className,
+}: {
+  files: SubmittedFile[];
+  timeZone: string;
+  className: string;
+}) {
+  return (
+    <ul className={`space-y-1 text-sm ${className}`}>
+      {files.map((file, i) => (
+        <li key={i} className="truncate">
+          {file.name}
+          {file.addedAt !== null && (
+            <span className="ml-1.5 text-muted tabular-nums">
+              added {formatStamp(file.addedAt, timeZone)}
+            </span>
+          )}
+        </li>
+      ))}
+    </ul>
   );
 }
 

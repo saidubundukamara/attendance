@@ -15,6 +15,7 @@ import {
   ensureAssignmentFolder,
   rejudgeLateness,
   removeSubmission,
+  setAddFilesUntil,
 } from "@/lib/submissions";
 import { shiftCutoff } from "@/lib/late-window";
 import { appTimeZone, localInputToMs } from "@/lib/timezone";
@@ -378,6 +379,30 @@ export async function removeSubmissionAction(
   revalidatePath(`/classes/${removed.classId}`);
   revalidatePath(
     `/classes/${removed.classId}/assignments/${removed.assignmentId}`,
+  );
+}
+
+// Lets everyone a submission covers add files they left out until `until`
+// (a datetime-local value in the app's time zone), or stops it when null.
+export async function allowAddingFiles(
+  submissionId: number,
+  until: string | null,
+): Promise<{ error: string } | undefined> {
+  await requireLecturer();
+  if (!Number.isInteger(submissionId) || submissionId <= 0) {
+    return { error: "Submission not found." };
+  }
+  let ms: number | null = null;
+  if (until !== null) {
+    ms = localInputToMs(until, appTimeZone());
+    if (ms === null) return { error: "Enter a date and time." };
+    if (ms <= Date.now()) return { error: "Pick a time in the future." };
+  }
+  const changed = await setAddFilesUntil(db, submissionId, ms);
+  if (!changed) return { error: "This submission was removed." };
+  after(() => scheduleSubmissionsSync(changed.classId));
+  revalidatePath(
+    `/classes/${changed.classId}/assignments/${changed.assignmentId}`,
   );
 }
 

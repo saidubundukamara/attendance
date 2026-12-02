@@ -2,7 +2,7 @@
 // they read from the request and turn the returned code into a response.
 // Drive is passed in so the rules can be tested without the network.
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import type { Db } from "@/lib/db/client";
 import {
   assignments,
@@ -40,6 +40,7 @@ export type SubmitCode =
   | "BAD_FILE"
   | "EXPIRED"
   | "UPLOAD_FAILED"
+  | "NOT_ALLOWED"
   | "RATE_LIMITED";
 
 // Time allowed between starting an upload and confirming it. Lateness is
@@ -210,6 +211,38 @@ function takenMessage(taken: { name: string; submittedByName: string }[]) {
   return `${first.name} has already been submitted for by ${first.submittedByName}.`;
 }
 
+// A file on a submission; `addedAt` is set when it was added after the
+// hand-in, when the lecturer let the student add files.
+export type SubmittedFile = { name: string; addedAt: number | null };
+
+// The files on these submissions, oldest first. Rows still being added have
+// no Drive file yet and are skipped, so a half-finished addition never shows.
+async function confirmedFiles(db: Pick<Db, "select">, submissionIds: number[]) {
+  if (submissionIds.length === 0) return [];
+  return await db
+    .select({
+      submissionId: submissionFiles.submissionId,
+      name: submissionFiles.originalName,
+      addedAt: submissionFiles.addedAt,
+    })
+    .from(submissionFiles)
+    .where(
+      and(
+        inArray(submissionFiles.submissionId, submissionIds),
+        isNotNull(submissionFiles.driveFileId),
+      ),
+    )
+    .orderBy(asc(submissionFiles.id))
+    .all();
+}
+
+async function filesOf(db: Db, submissionId: number): Promise<SubmittedFile[]> {
+  return (await confirmedFiles(db, [submissionId])).map(({ name, addedAt }) => ({
+    name,
+    addedAt,
+  }));
+}
+
 export type StudentItem = {
   id: number;
   title: string;
@@ -227,7 +260,9 @@ export type StudentItem = {
   submission: {
     late: boolean;
     submittedAt: number;
-    files: string[];
+    files: SubmittedFile[];
+    // Until when the lecturer lets them add files they left out, or null.
+    addFilesUntil: number | null;
     // Null when the student submitted it themselves.
     submittedBy: string | null;
     // Everyone the submission covers, the submitter first.
@@ -283,6 +318,7 @@ export async function lookupStudent(
           submittedBy: submissions.studentId,
           late: submissions.late,
           submittedAt: submissions.submittedAt,
+          addFilesUntil: submissions.addFilesUntil,
         })
         .from(submissionMembers)
         .innerJoin(
@@ -301,22 +337,10 @@ export async function lookupStudent(
         )
         .all()
     : [];
-  const files = done.length
-    ? await db
-        .select({
-          submissionId: submissionFiles.submissionId,
-          name: submissionFiles.originalName,
-        })
-        .from(submissionFiles)
-        .where(
-          inArray(
-            submissionFiles.submissionId,
-            done.map((d) => d.submissionId),
-          ),
-        )
-        .orderBy(asc(submissionFiles.id))
-        .all()
-    : [];
+  const files = await confirmedFiles(
+    db,
+    done.map((d) => d.submissionId),
+  );
   const members = done.length
     ? await db
         .select({
@@ -351,7 +375,8 @@ export async function lookupStudent(
               submittedAt: sub.submittedAt ?? 0,
               files: files
                 .filter((f) => f.submissionId === sub.submissionId)
-                .map((f) => f.name),
+                .map(({ name, addedAt }) => ({ name, addedAt })),
+              addFilesUntil: sub.addFilesUntil,
               submittedBy:
                 sub.submittedBy === student.id
                   ? null
@@ -507,6 +532,49 @@ async function resolveGroup(
   return members;
 }
 
+// What each file will be called in Drive: after the student, so the
+// lecturer can tell whose it is in the folder.
+function planFiles(student: EnrolledStudent, files: FileMeta[]) {
+  return files.map((file) => {
+    const originalName = cleanFileName(file.name);
+    const ext = fileExtension(originalName) as AllowedExtension;
+    return {
+      originalName,
+      driveName: `${student.studentId} - ${student.name} - ${originalName}`,
+      mime: ALLOWED_TYPES[ext],
+      size: file.size,
+    };
+  });
+}
+
+// One Drive upload per file into the item's folder, or null when Drive
+// could not be reached.
+async function openUploads(
+  db: Db,
+  drive: DriveIo,
+  assignmentId: number,
+  planned: ReturnType<typeof planFiles>,
+  origin: string,
+): Promise<string[] | null> {
+  try {
+    const folderId = await ensureAssignmentFolder(db, drive, assignmentId);
+    return await Promise.all(
+      planned.map((file) =>
+        drive.createUploadSession({
+          name: file.driveName,
+          mime: file.mime,
+          size: file.size,
+          parentId: folderId,
+          origin,
+        }),
+      ),
+    );
+  } catch (error) {
+    console.error("Could not start Drive upload", error);
+    return null;
+  }
+}
+
 export async function startSubmission(
   db: Db,
   drive: DriveIo,
@@ -547,35 +615,9 @@ export async function startSubmission(
   const problem = checkFiles(input.files);
   if (problem) return { code: "BAD_FILE", message: problem };
 
-  const planned = input.files.map((file) => {
-    const originalName = cleanFileName(file.name);
-    const ext = fileExtension(originalName) as AllowedExtension;
-    return {
-      originalName,
-      driveName: `${student.studentId} - ${student.name} - ${originalName}`,
-      mime: ALLOWED_TYPES[ext],
-      size: file.size,
-    };
-  });
-
-  let uploadUrls: string[];
-  try {
-    const folderId = await ensureAssignmentFolder(db, drive, assignment.id);
-    uploadUrls = await Promise.all(
-      planned.map((file) =>
-        drive.createUploadSession({
-          name: file.driveName,
-          mime: file.mime,
-          size: file.size,
-          parentId: folderId,
-          origin: input.origin,
-        }),
-      ),
-    );
-  } catch (error) {
-    console.error("Could not start Drive upload", error);
-    return { code: "UPLOAD_FAILED" };
-  }
+  const planned = planFiles(student, input.files);
+  const uploadUrls = await openUploads(db, drive, assignment.id, planned, input.origin);
+  if (!uploadUrls) return { code: "UPLOAD_FAILED" };
 
   const token = randomUUID();
   const userAgent = input.userAgent.slice(0, 300);
@@ -690,7 +732,7 @@ export type CompleteResult =
       classId: number;
       late: boolean;
       submittedAt: number;
-      files: string[];
+      files: SubmittedFile[];
       // Everyone the submission covers, the submitter first.
       members: string[];
     }
@@ -705,6 +747,49 @@ async function memberNames(db: Db, submissionId: number) {
     .orderBy(asc(submissionMembers.id))
     .all();
   return rows.map((r) => r.name);
+}
+
+// The Drive id the browser reported for each file, once Drive confirms the
+// file is in the item's folder whole and under the name it was given.
+async function checkUploads(
+  drive: DriveIo,
+  files: { id: number; originalName: string; driveName: string; size: number }[],
+  uploads: { fileId: number; driveFileId: string }[],
+  folderId: string | null,
+): Promise<string[] | { code: "UPLOAD_FAILED"; message?: string }> {
+  const given = new Map(uploads.map((u) => [u.fileId, u.driveFileId]));
+  const driveIds = files.map((f) => given.get(f.id));
+  if (
+    files.length === 0 ||
+    driveIds.some((id) => !id) ||
+    new Set(driveIds).size !== files.length ||
+    !folderId
+  ) {
+    return { code: "UPLOAD_FAILED", message: "Some files did not finish uploading." };
+  }
+  try {
+    const found = await Promise.all(
+      driveIds.map((id) => drive.getFile(id as string)),
+    );
+    for (const [i, file] of files.entries()) {
+      const remote = found[i];
+      if (
+        !remote ||
+        !remote.parents.includes(folderId) ||
+        remote.name !== file.driveName ||
+        remote.size !== file.size
+      ) {
+        return {
+          code: "UPLOAD_FAILED",
+          message: `"${file.originalName}" did not reach Google Drive.`,
+        };
+      }
+    }
+  } catch (error) {
+    console.error("Could not check Drive upload", error);
+    return { code: "UPLOAD_FAILED" };
+  }
+  return driveIds as string[];
 }
 
 export async function completeSubmission(
@@ -739,7 +824,6 @@ export async function completeSubmission(
     .where(eq(submissionFiles.submissionId, sub.id))
     .orderBy(asc(submissionFiles.id))
     .all();
-  const names = files.map((f) => f.originalName);
 
   // A repeated request after success (e.g. a retry on a flaky connection).
   if (sub.status === "COMPLETE") {
@@ -748,44 +832,14 @@ export async function completeSubmission(
       classId: sub.classId,
       late: sub.late,
       submittedAt: sub.submittedAt ?? now,
-      files: names,
+      files: await filesOf(db, sub.id),
       members: await memberNames(db, sub.id),
     };
   }
   if (now - sub.startedAt > UPLOAD_WINDOW_MS) return { code: "EXPIRED" };
 
-  const given = new Map(input.uploads.map((u) => [u.fileId, u.driveFileId]));
-  const driveIds = files.map((f) => given.get(f.id));
-  if (
-    driveIds.some((id) => !id) ||
-    new Set(driveIds).size !== files.length ||
-    !sub.folderId
-  ) {
-    return { code: "UPLOAD_FAILED", message: "Some files did not finish uploading." };
-  }
-
-  try {
-    const found = await Promise.all(
-      driveIds.map((id) => drive.getFile(id as string)),
-    );
-    for (const [i, file] of files.entries()) {
-      const remote = found[i];
-      if (
-        !remote ||
-        !remote.parents.includes(sub.folderId) ||
-        remote.name !== file.driveName ||
-        remote.size !== file.size
-      ) {
-        return {
-          code: "UPLOAD_FAILED",
-          message: `"${file.originalName}" did not reach Google Drive.`,
-        };
-      }
-    }
-  } catch (error) {
-    console.error("Could not check Drive upload", error);
-    return { code: "UPLOAD_FAILED" };
-  }
+  const driveIds = await checkUploads(drive, files, input.uploads, sub.folderId);
+  if (!Array.isArray(driveIds)) return driveIds;
 
   const completed = await db.transaction(async (tx) => {
     // A group mate may have submitted for someone here since this upload
@@ -843,9 +897,240 @@ export async function completeSubmission(
     classId: sub.classId,
     late: sub.late,
     submittedAt: now,
-    files: names,
+    files: await filesOf(db, sub.id),
     members: await memberNames(db, sub.id),
   };
+}
+
+export type AddInput = Omit<StartInput, "memberIdsRaw">;
+
+const NOT_ALLOWED = {
+  code: "NOT_ALLOWED",
+  message: "Adding files to this item is not open to you. Ask your lecturer.",
+} as const;
+
+// Adding files the student left out, once the lecturer has allowed it on
+// their submission. Anyone the submission covers may add, until
+// `addFilesUntil`, even after the item has closed: the lecturer chose to let
+// them. The files already handed in, the time and the late mark stay as
+// they are. Up to MAX_FILES per addition, like a first hand-in.
+export async function startAddition(
+  db: Db,
+  drive: DriveIo,
+  input: AddInput,
+  now: number = Date.now(),
+): Promise<StartResult> {
+  if (limited(input.ip, now)) return { code: "RATE_LIMITED" };
+
+  const student = await findEnrolledStudent(db, input.classId, input.studentIdRaw);
+  if (typeof student === "string") return { code: student };
+
+  const assignment = await db
+    .select({ id: assignments.id })
+    .from(assignments)
+    .where(
+      and(
+        eq(assignments.id, input.assignmentId),
+        eq(assignments.classId, input.classId),
+      ),
+    )
+    .get();
+  if (!assignment) return { code: "NO_ASSIGNMENT" };
+
+  // Through the members table, so a group mate can add to the group's work.
+  const sub = await db
+    .select({ id: submissions.id, addFilesUntil: submissions.addFilesUntil })
+    .from(submissionMembers)
+    .innerJoin(submissions, eq(submissions.id, submissionMembers.submissionId))
+    .where(
+      and(
+        eq(submissionMembers.assignmentId, assignment.id),
+        eq(submissionMembers.studentId, student.id),
+        eq(submissions.status, "COMPLETE"),
+      ),
+    )
+    .get();
+  if (!sub || !(now < (sub.addFilesUntil ?? 0))) return NOT_ALLOWED;
+
+  const problem = checkFiles(input.files);
+  if (problem) return { code: "BAD_FILE", message: problem };
+
+  const planned = planFiles(student, input.files);
+  const uploadUrls = await openUploads(db, drive, assignment.id, planned, input.origin);
+  if (!uploadUrls) return { code: "UPLOAD_FAILED" };
+
+  const token = randomUUID();
+  const saved = await db.transaction(async (tx) => {
+    // The lecturer may have stopped it or removed the submission while
+    // Drive was being set up.
+    const taken = await tx
+      .update(submissions)
+      .set({ addToken: token, addStartedAt: now })
+      .where(
+        and(
+          eq(submissions.id, sub.id),
+          eq(submissions.status, "COMPLETE"),
+          sql`${submissions.addFilesUntil} > ${now}`,
+        ),
+      )
+      .returning({ late: submissions.late })
+      .get();
+    if (!taken) return null;
+    // An earlier addition that never finished is dropped.
+    await tx
+      .delete(submissionFiles)
+      .where(
+        and(
+          eq(submissionFiles.submissionId, sub.id),
+          isNull(submissionFiles.driveFileId),
+        ),
+      )
+      .run();
+    const fileRows = await tx
+      .insert(submissionFiles)
+      .values(planned.map((file) => ({ submissionId: sub.id, ...file })))
+      .returning({ id: submissionFiles.id })
+      .all();
+    return { late: taken.late, fileIds: fileRows.map((f) => f.id) };
+  });
+  if (!saved) return NOT_ALLOWED;
+
+  return {
+    code: "OK",
+    submissionId: sub.id,
+    token,
+    late: saved.late,
+    uploads: saved.fileIds.map((fileId, i) => ({
+      fileId,
+      uploadUrl: uploadUrls[i],
+    })),
+  };
+}
+
+export async function completeAddition(
+  db: Db,
+  drive: DriveIo,
+  input: CompleteInput,
+  now: number = Date.now(),
+): Promise<CompleteResult> {
+  if (limited(input.ip, now)) return { code: "RATE_LIMITED" };
+
+  const sub = await db
+    .select({
+      id: submissions.id,
+      token: submissions.addToken,
+      startedAt: submissions.addStartedAt,
+      late: submissions.late,
+      submittedAt: submissions.submittedAt,
+      classId: assignments.classId,
+      folderId: assignments.driveFolderId,
+    })
+    .from(submissions)
+    .innerJoin(assignments, eq(assignments.id, submissions.assignmentId))
+    .where(
+      and(eq(submissions.id, input.submissionId), eq(submissions.status, "COMPLETE")),
+    )
+    .get();
+  if (!sub) return { code: "EXPIRED" };
+
+  const done = async (): Promise<CompleteResult> => ({
+    code: "OK",
+    classId: sub.classId,
+    late: sub.late,
+    submittedAt: sub.submittedAt ?? 0,
+    files: await filesOf(db, sub.id),
+    members: await memberNames(db, sub.id),
+  });
+  // The token is cleared on success, so a repeat (a retry on a flaky
+  // connection) is known by its files already holding these Drive ids.
+  const repeat = async () => {
+    if (input.uploads.length === 0) return false;
+    const rows = await db
+      .select({ id: submissionFiles.id, driveFileId: submissionFiles.driveFileId })
+      .from(submissionFiles)
+      .where(
+        and(
+          eq(submissionFiles.submissionId, sub.id),
+          inArray(
+            submissionFiles.id,
+            input.uploads.map((u) => u.fileId),
+          ),
+        ),
+      )
+      .all();
+    return (
+      rows.length === input.uploads.length &&
+      input.uploads.every((u) =>
+        rows.some((r) => r.id === u.fileId && r.driveFileId === u.driveFileId),
+      )
+    );
+  };
+
+  if (sub.token !== input.token) {
+    return (await repeat()) ? await done() : { code: "EXPIRED" };
+  }
+  if (now - (sub.startedAt ?? 0) > UPLOAD_WINDOW_MS) return { code: "EXPIRED" };
+
+  const files = await db
+    .select()
+    .from(submissionFiles)
+    .where(
+      and(
+        eq(submissionFiles.submissionId, sub.id),
+        isNull(submissionFiles.driveFileId),
+      ),
+    )
+    .orderBy(asc(submissionFiles.id))
+    .all();
+  const driveIds = await checkUploads(drive, files, input.uploads, sub.folderId);
+  if (!Array.isArray(driveIds)) return driveIds;
+
+  const completed = await db.transaction(async (tx) => {
+    // Only the addition holding the token finishes; a newer one may have
+    // taken over, or the lecturer removed the submission.
+    const result = await tx
+      .update(submissions)
+      .set({ addToken: null, addStartedAt: null })
+      .where(
+        and(eq(submissions.id, sub.id), eq(submissions.addToken, input.token)),
+      )
+      .run();
+    if (result.rowsAffected === 0) return false;
+    for (const [i, file] of files.entries()) {
+      await tx
+        .update(submissionFiles)
+        .set({ driveFileId: driveIds[i], addedAt: now })
+        .where(eq(submissionFiles.id, file.id))
+        .run();
+    }
+    return true;
+  });
+  if (!completed && !(await repeat())) return { code: "EXPIRED" };
+  return await done();
+}
+
+// The lecturer lets everyone a submission covers add files to it until
+// `until`, or stops that with null. Only finished submissions.
+export async function setAddFilesUntil(
+  db: Db,
+  submissionId: number,
+  until: number | null,
+): Promise<{ classId: number; assignmentId: number } | null> {
+  const row = await db
+    .update(submissions)
+    .set({ addFilesUntil: until })
+    .where(
+      and(eq(submissions.id, submissionId), eq(submissions.status, "COMPLETE")),
+    )
+    .returning({ assignmentId: submissions.assignmentId })
+    .get();
+  if (!row) return null;
+  const item = await db
+    .select({ classId: assignments.classId })
+    .from(assignments)
+    .where(eq(assignments.id, row.assignmentId))
+    .get();
+  return item ? { classId: item.classId, assignmentId: row.assignmentId } : null;
 }
 
 // Takes back a submission, for when a student handed in the wrong thing:

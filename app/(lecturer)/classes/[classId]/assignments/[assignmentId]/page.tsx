@@ -22,6 +22,7 @@ import { acceptsSubmissions, itemStatus, latePolicy } from "@/lib/late-window";
 import { AssignmentForm } from "../../assignment-form";
 import { CopyLinkButton } from "../../copy-link-button";
 import {
+  AddFilesControl,
   DeleteButton,
   OpenToggle,
   RemoveSubmissionButton,
@@ -102,6 +103,9 @@ export default async function AssignmentPage({
           `${msToLocalInput(now, timeZone).slice(0, 10)}T23:59`,
           timeZone,
         ) ?? now);
+  // Suggested end for letting a student add missing files: 3 days ahead,
+  // at 23:59.
+  const addFilesDefault = `${msToLocalInput(now + 3 * DAY, timeZone).slice(0, 10)}T23:59`;
   const quick = [
     { label: "+1 day", days: 1 },
     { label: "+3 days", days: 3 },
@@ -266,10 +270,23 @@ export default async function AssignmentPage({
                           </a>
                           <span className="ml-1.5 text-xs text-muted">
                             {formatSize(file.size)}
+                            {file.addedAt !== null &&
+                              ` · added ${formatDeadline(file.addedAt, timeZone)}`}
                           </span>
                         </li>
                       ))}
                     </ul>
+                    <AddFilesControl
+                      submissionId={entry.submission.id}
+                      until={
+                        entry.submission.addFilesUntil !== null &&
+                        entry.submission.addFilesUntil > now
+                          ? formatDeadline(entry.submission.addFilesUntil, timeZone)
+                          : null
+                      }
+                      defaultValue={addFilesDefault}
+                      timeZone={timeZone}
+                    />
                     <RemoveSubmissionButton
                       submissionId={entry.submission.id}
                       question={removeQuestion(entry)}
