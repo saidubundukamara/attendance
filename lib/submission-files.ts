@@ -9,7 +9,7 @@ export const ALLOWED_TYPES = {
 export type AllowedExtension = keyof typeof ALLOWED_TYPES;
 export const ACCEPT_ATTRIBUTE = ".pdf,.docx,.zip";
 export const MAX_FILES = 5;
-export const MAX_FILE_BYTES = 200 * 1024 * 1024;
+export const MAX_FILE_BYTES = 500 * 1024 * 1024;
 
 // Group work is handed in with at least this many group mates added, so the
 // rest of the group isn't left without a submission. Never more than the
