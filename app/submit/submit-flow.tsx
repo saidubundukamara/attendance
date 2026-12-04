@@ -94,7 +94,14 @@ async function post<T>(url: string, body: unknown): Promise<T> {
   return (await res.json()) as T;
 }
 
-// Sends the file straight to Google Drive and resolves with its Drive id.
+// An R2 upload answers with no body; its id is the object key, the URL's
+// path after the bucket.
+function keyFromUrl(url: string): string {
+  return new URL(url).pathname.split("/").slice(2).map(decodeURIComponent).join("/");
+}
+
+// Sends the file straight to storage (Google Drive or R2) and resolves with
+// its id there.
 function uploadToDrive(
   url: string,
   file: File,
@@ -106,7 +113,9 @@ function uploadToDrive(
     xhr.upload.onprogress = (event) => onProgress(event.loaded);
     xhr.onload = () => {
       try {
-        const id = (JSON.parse(xhr.responseText) as { id?: string }).id;
+        const id = xhr.responseText
+          ? (JSON.parse(xhr.responseText) as { id?: string }).id
+          : keyFromUrl(url);
         if (xhr.status >= 200 && xhr.status < 300 && id) resolve(id);
         else reject(new Error(`Upload failed (${xhr.status})`));
       } catch {

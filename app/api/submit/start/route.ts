@@ -1,7 +1,7 @@
 // Public: checks a submission and opens one Drive upload per file.
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { googleDrive } from "@/lib/google/drive";
+import { storage } from "@/lib/storage";
 import { getClientIp } from "@/lib/request";
 import { MAX_FILES } from "@/lib/submission-files";
 import { startSubmission } from "@/lib/submissions";
@@ -28,7 +28,7 @@ const schema = z.object({
 export async function POST(request: Request) {
   const body = await readJson(request, schema);
   if (!body) return json({ code: "BAD_REQUEST" }, 400);
-  const result = await startSubmission(db, googleDrive, {
+  const result = await startSubmission(db, storage, {
     classId: body.classId,
     studentIdRaw: body.studentId,
     assignmentId: body.assignmentId,

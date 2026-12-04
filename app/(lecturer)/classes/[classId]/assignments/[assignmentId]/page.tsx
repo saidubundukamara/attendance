@@ -11,7 +11,7 @@ import {
   type RosterEntry,
 } from "@/lib/data/assignments";
 import { db } from "@/lib/db";
-import { driveFileUrl, driveFolderUrl } from "@/lib/google/drive";
+import { fileUrl, folderUrl } from "@/lib/storage";
 import {
   appTimeZone,
   formatDeadline,
@@ -56,7 +56,7 @@ type Filter = keyof typeof FILTERS;
 function removeQuestion(entry: RosterEntry): string {
   const everyone = [entry.name, ...(entry.submission?.groupmates ?? [])];
   const tail =
-    "The files go to the Drive trash and they can submit again.";
+    "The files go to the trash and they can submit again.";
   if (everyone.length === 1) return `Remove ${entry.name}'s submission? ${tail}`;
   const names = `${everyone.slice(0, -1).join(", ")} and ${everyone.at(-1)}`;
   return `Remove this submission for ${names}? ${tail}`;
@@ -166,9 +166,9 @@ export default async function AssignmentPage({
           Edit details
         </Link>
         <CopyLinkButton url={`${process.env.APP_URL ?? ""}/submit`} />
-        {assignment.driveFolderId && (
+        {assignment.driveFolderId && folderUrl(assignment.driveFolderId) && (
           <a
-            href={driveFolderUrl(assignment.driveFolderId)}
+            href={folderUrl(assignment.driveFolderId)!}
             target="_blank"
             rel="noreferrer"
             className="text-sm font-medium underline-offset-4 hover:underline"
@@ -261,7 +261,7 @@ export default async function AssignmentPage({
                       {entry.submission.files.map((file) => (
                         <li key={file.driveFileId}>
                           <a
-                            href={driveFileUrl(file.driveFileId)}
+                            href={fileUrl(file.driveFileId)}
                             target="_blank"
                             rel="noreferrer"
                             className="font-medium underline-offset-4 hover:underline"

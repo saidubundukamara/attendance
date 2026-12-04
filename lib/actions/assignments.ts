@@ -9,7 +9,7 @@ import { requireLecturer } from "@/lib/auth";
 import { hasSubmissions } from "@/lib/data/assignments";
 import { db, type Db } from "@/lib/db";
 import { assignments, classes, submissions } from "@/lib/db/schema";
-import { googleDrive } from "@/lib/google/drive";
+import { storage } from "@/lib/storage";
 import { scheduleSubmissionsSync, syncSubmissionsTab } from "@/lib/sheets/sync";
 import {
   ensureAssignmentFolder,
@@ -115,7 +115,7 @@ async function titleTaken(
 function afterChange(classId: number, assignmentId: number) {
   after(async () => {
     try {
-      await ensureAssignmentFolder(db, googleDrive, assignmentId);
+      await ensureAssignmentFolder(db, storage, assignmentId);
     } catch (error) {
       console.error("Could not create the Drive folder", error);
     }
@@ -230,7 +230,7 @@ export async function updateAssignment(
   if (folderId && title !== current.title) {
     after(async () => {
       try {
-        await googleDrive.renameFolder(folderId, title);
+        await storage.renameFolder(folderId, title);
       } catch (error) {
         console.error("Could not rename the Drive folder", error);
       }
@@ -369,7 +369,7 @@ export async function removeSubmissionAction(
   after(async () => {
     for (const fileId of removed.driveFileIds) {
       try {
-        await googleDrive.trashFile(fileId);
+        await storage.trashFile(fileId);
       } catch (error) {
         console.error("Could not move the file to the Drive trash", error);
       }

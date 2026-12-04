@@ -781,7 +781,7 @@ async function checkUploads(
       ) {
         return {
           code: "UPLOAD_FAILED",
-          message: `"${file.originalName}" did not reach Google Drive.`,
+          message: `"${file.originalName}" did not finish uploading.`,
         };
       }
     }
