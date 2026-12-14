@@ -24,6 +24,7 @@ import {
   MAX_FILES,
 } from "@/lib/submission-files";
 import { acceptsSubmissions, closedByCutoff } from "@/lib/late-window";
+import { retry } from "@/lib/retry";
 import type {
   LookupResult,
   StudentItem,
@@ -362,26 +363,30 @@ export function SubmitFlow({
       setProgress([...loaded]);
       const uploads: { fileId: number; driveFileId: string }[] = [];
       for (const [i, file] of files.entries()) {
-        const driveFileId = await uploadToDrive(
-          start.uploads[i].uploadUrl,
-          file,
-          (bytes) => {
+        const url = start.uploads[i].uploadUrl;
+        const driveFileId = await retry(() =>
+          uploadToDrive(url, file, (bytes) => {
             loaded[i] = bytes;
             setProgress([...loaded]);
-          },
-        );
+          }),
+        ).catch((error: unknown) => {
+          // The file often arrives even though its answer was lost. An R2
+          // link names the file, so let the server check whether it is there.
+          if (url.includes(".r2.cloudflarestorage.com/")) return keyFromUrl(url);
+          throw error;
+        });
         loaded[i] = file.size;
         setProgress([...loaded]);
         uploads.push({ fileId: start.uploads[i].fileId, driveFileId });
       }
 
-      const complete = await post<
-        (Done & { code: "OK" }) | { code: string; message?: string }
-      >(adding ? "/api/submit/add/complete" : "/api/submit/complete", {
-        submissionId: start.submissionId,
-        token: start.token,
-        uploads,
-      });
+      // Safe to repeat: the server answers OK again once it is recorded.
+      const complete = await retry(() =>
+        post<(Done & { code: "OK" }) | { code: string; message?: string }>(
+          adding ? "/api/submit/add/complete" : "/api/submit/complete",
+          { submissionId: start.submissionId, token: start.token, uploads },
+        ),
+      );
       if (complete.code !== "OK" || !("files" in complete)) {
         setError(message(complete));
         return;
