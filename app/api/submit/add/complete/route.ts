@@ -17,7 +17,7 @@ const schema = z.object({
     .array(
       z.object({
         fileId: z.number().int().positive(),
-        driveFileId: z.string().min(1).max(200),
+        driveFileId: z.string().min(1).max(1024), // R2 keys run long; 1024 is its limit
       }),
     )
     .max(MAX_FILES),
